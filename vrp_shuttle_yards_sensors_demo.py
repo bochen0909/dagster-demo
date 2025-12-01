@@ -1,10 +1,30 @@
 """
 VRP Shuttle Yards Sensor + Schedule Demo
 
-This demo mirrors the user request from PR #1667 with four dummy jobs that
-should run sequentially. Job 1 is not partitioned; jobs 2-4 are partitioned
-by market. Sensors daisy-chain the jobs so that downstream jobs launch for
-the same market immediately after the upstream market run succeeds.
+Demonstrates a dynamic partition-based data pipeline for Vehicle Routing Problem (VRP)
+optimization across multiple markets. The pipeline consists of five sequential jobs:
+
+1. Baseline job (non-partitioned): Syncs active market partitions from Snowflake and 
+   generates baseline weekly data for all markets
+2. Clustering job (partitioned by market): Performs clustering analysis per market
+3. Parameter tuning job (partitioned by market): Tunes VRP parameters based on clustering
+4. VRP execution job (partitioned by market): Runs VRP optimization with tuned parameters
+5. Final summary job (non-partitioned): Consolidates results after all markets complete
+
+The pipeline uses run_status_sensors to create a daisy-chain execution pattern where:
+- After baseline completes, clustering launches for ALL markets in parallel
+- Each market flows through clustering → tuning → VRP sequentially
+- Final summary triggers only when ALL market VRP runs succeed
+
+Dynamic partitions allow markets to be added/removed without code changes, with
+the active_markets_partitions_asset synchronizing partitions from the database
+on each baseline run.
+
+Architecture:
+- Schedule: Daily at 6am US/Central triggers the baseline job
+- Sensors: Monitor job success and automatically trigger downstream jobs
+- Batch tracking: Uses baseline_run_id tag to track related runs across the pipeline
+- Failure handling: Final summary only runs if all market partitions succeed
 """
 
 from datetime import datetime
@@ -38,10 +58,20 @@ default_schedule_status = DefaultScheduleStatus.RUNNING
 
 # Dummy SnowflakeResource ----------------------------------------------
 class SnowflakeResource(ConfigurableResource):
-    """Dummy Snowflake resource that returns random markets."""
+    """Mock Snowflake resource for demonstration purposes.
+    
+    Returns a random selection of 3-6 markets to simulate database queries.
+    """
     
     def execute_raw_sql(self, query: str) -> list:
-        """Mock SQL execution that returns random markets."""
+        """Execute a mock SQL query.
+        
+        Args:
+            query: SQL query string (ignored in mock implementation)
+            
+        Returns:
+            List of tuples containing market codes, simulating database results
+        """
         all_markets = ["austin", "chicago", "denver", "phoenix", "seattle", "miami", "dallas"]
         # Randomly select 3-6 markets
         num_markets = random.randint(3, 6)
@@ -51,11 +81,14 @@ class SnowflakeResource(ConfigurableResource):
 
 # Dummy assets --------------------------------------------------------------
 @asset
-def market_partitions_asset(
+def active_markets_partitions_asset(
     context: AssetExecutionContext, snowflake_v2: SnowflakeResource
 ) -> None:
-    """
-    Asset to sync market partitions from database.
+    """Synchronize dynamic market partitions from the database.
+    
+    Queries the Snowflake database for active markets and updates the dynamic
+    partition definition by adding new markets and removing inactive ones.
+    Logs all partition changes and reports metadata on the operation.
     """
     # Fetch current markets from database
     query = """
@@ -105,8 +138,13 @@ def market_partitions_asset(
 
 @asset
 def vrp_shuttle_yards_baseline_week_by_market_asset() -> str:
-    """
-    Non-partitioned baseline asset.
+    """Generate baseline weekly data for all markets.
+    
+    Non-partitioned asset that runs once per schedule trigger to establish
+    the baseline data needed for downstream market-specific processing.
+    
+    Returns:
+        Completion message with timestamp
     """
     message = f"baseline complete at {datetime.utcnow().isoformat()}"
     return message
@@ -114,8 +152,13 @@ def vrp_shuttle_yards_baseline_week_by_market_asset() -> str:
 
 @asset(partitions_def=market_partitions)
 def vrp_shuttle_yards_clustering_asset(context) -> str:
-    """
-    Partitioned clustering asset by market.
+    """Perform clustering analysis for a specific market.
+    
+    Partitioned asset that processes one market at a time. Triggered by
+    sensor after baseline job completes.
+    
+    Returns:
+        Completion message with market and timestamp
     """
     market = context.partition_key
     return f"clustering complete for {market} at {datetime.utcnow().isoformat()}"
@@ -123,8 +166,13 @@ def vrp_shuttle_yards_clustering_asset(context) -> str:
 
 @asset(partitions_def=market_partitions)
 def vrp_shuttle_yards_parameter_tuning_asset(context) -> str:
-    """
-    Partitioned parameter tuning asset by market.
+    """Tune VRP parameters for a specific market.
+    
+    Partitioned asset that optimizes parameters based on clustering results.
+    Triggered by sensor after clustering completes for the market.
+    
+    Returns:
+        Completion message with market and timestamp
     """
     market = context.partition_key
     return f"tuning complete for {market} at {datetime.utcnow().isoformat()}"
@@ -132,8 +180,13 @@ def vrp_shuttle_yards_parameter_tuning_asset(context) -> str:
 
 @asset(partitions_def=market_partitions)
 def vrp_shuttle_yards_vrp_asset(context) -> str:
-    """
-    Partitioned VRP asset by market.
+    """Execute Vehicle Routing Problem optimization for a specific market.
+    
+    Partitioned asset that performs the main VRP computation using tuned
+    parameters. Triggered by sensor after parameter tuning completes.
+    
+    Returns:
+        Completion message with market and timestamp
     """
     market = context.partition_key
     return f"vrp execution complete for {market} at {datetime.utcnow().isoformat()}"
@@ -141,8 +194,14 @@ def vrp_shuttle_yards_vrp_asset(context) -> str:
 
 @asset
 def vrp_shuttle_yards_final_summary_asset() -> str:
-    """
-    Non-partitioned final summary asset that runs after all VRP partitions complete.
+    """Generate final summary report after all market VRP runs complete.
+    
+    Non-partitioned asset that consolidates results from all market-specific
+    VRP executions. Triggered by sensor only when all markets have successfully
+    completed their VRP processing.
+    
+    Returns:
+        Completion message with timestamp
     """
     message = f"final summary complete at {datetime.utcnow().isoformat()}"
     return message
@@ -152,7 +211,7 @@ def vrp_shuttle_yards_final_summary_asset() -> str:
 vrp_shuttle_yards_baseline_week_by_market_job = define_asset_job(
     "vrp_shuttle_yards_baseline_week_by_market_job",
     selection=AssetSelection.assets(
-        market_partitions_asset, vrp_shuttle_yards_baseline_week_by_market_asset
+        active_markets_partitions_asset, vrp_shuttle_yards_baseline_week_by_market_asset
     ),
 )
 
@@ -196,9 +255,14 @@ baseline_daily_schedule = ScheduleDefinition(
 def clustering_sensor_after_baseline(
     context: RunStatusSensorContext,
 ) -> Iterable[RunRequest]:
-    """
-    When the non-partitioned baseline job succeeds, kick off clustering for
-    every market so downstream jobs can proceed market-by-market.
+    """Trigger clustering jobs for all markets after baseline completes.
+    
+    Monitors the baseline job and upon successful completion, launches
+    clustering jobs for every active market partition. Uses the baseline
+    run_id as a batch identifier to track related runs across the pipeline.
+    
+    Yields:
+        RunRequest for each active market with batch tracking tags
     """
     # Use baseline run_id as the batch identifier
     baseline_run_id = context.dagster_run.run_id
@@ -229,9 +293,14 @@ def clustering_sensor_after_baseline(
 def parameter_tuning_sensor_after_clustering(
     context: RunStatusSensorContext,
 ) -> Iterable[RunRequest]:
-    """
-    When a clustering run for a market succeeds, launch parameter tuning for
-    the same market immediately.
+    """Trigger parameter tuning for a market after its clustering completes.
+    
+    Monitors clustering jobs and immediately launches parameter tuning for
+    the same market partition upon successful completion. Preserves the
+    baseline_run_id tag to maintain batch tracking through the pipeline.
+    
+    Yields:
+        RunRequest for the same market partition with propagated batch tags
     """
     def _partition_key_from_context(context: RunStatusSensorContext) -> Optional[str]:
         if context.dagster_event and context.dagster_event.partition:
@@ -267,9 +336,14 @@ def parameter_tuning_sensor_after_clustering(
 def vrp_sensor_after_parameter_tuning(
     context: RunStatusSensorContext,
 ) -> Iterable[RunRequest]:
-    """
-    When parameter tuning succeeds for a market, launch the final VRP job for
-    that same market.
+    """Trigger VRP execution for a market after its parameter tuning completes.
+    
+    Monitors parameter tuning jobs and immediately launches VRP execution for
+    the same market partition upon successful completion. Maintains batch
+    tracking by propagating the baseline_run_id tag.
+    
+    Yields:
+        RunRequest for the same market partition with batch tracking tags
     """
     def _partition_key_from_context(context: RunStatusSensorContext) -> Optional[str]:
         if context.dagster_event and context.dagster_event.partition:
@@ -306,9 +380,15 @@ def vrp_sensor_after_parameter_tuning(
 def final_summary_sensor_after_all_vrp(
     context: RunStatusSensorContext,
 ) -> Iterable[RunRequest]:
-    """
-    Trigger final summary job when ALL VRP partitions complete successfully.
-    Only triggers once when the full batch of partitions is complete.
+    """Trigger final summary job when all market VRP runs complete successfully.
+    
+    Monitors VRP job completions and tracks batch progress using baseline_run_id.
+    Only triggers the summary job when all expected market partitions have
+    completed successfully with no failures. Uses a minimum 60-second interval
+    to avoid excessive checking.
+    
+    Yields:
+        RunRequest for final summary job (only when entire batch is complete)
     """
     completed_run = context.dagster_run
 
@@ -368,7 +448,7 @@ def final_summary_sensor_after_all_vrp(
 
 defs = Definitions(
     assets=[
-        market_partitions_asset,
+        active_markets_partitions_asset,
         vrp_shuttle_yards_baseline_week_by_market_asset,
         vrp_shuttle_yards_clustering_asset,
         vrp_shuttle_yards_parameter_tuning_asset,
