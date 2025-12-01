@@ -17,6 +17,7 @@ from dagster import (
     DefaultSensorStatus,
     Definitions,
     RunRequest,
+    RunsFilter,
     RunStatusSensorContext,
     ScheduleDefinition,
     StaticPartitionsDefinition,
@@ -25,8 +26,8 @@ from dagster import (
     run_status_sensor,
 )
 
-MARKETS = ["austin", "chicago", "denver", "phoenix"]
-market_partitions = StaticPartitionsDefinition(MARKETS)
+ACTIVE_MARKETS = ["austin", "chicago", "denver", "phoenix"]
+market_partitions = StaticPartitionsDefinition(ACTIVE_MARKETS)
 default_sensor_status = DefaultSensorStatus.RUNNING
 default_schedule_status = DefaultScheduleStatus.RUNNING
 
@@ -241,7 +242,7 @@ def final_summary_sensor_after_all_vrp(
 
     # Get all VRP runs for this batch (same baseline_run_id)
     runs_filter = context.instance.get_runs(
-        filters=context.instance.RunsFilter(
+        filters=RunsFilter(
             job_name="vrp_shuttle_yards_vrp_job",
             tags={"baseline_run_id": baseline_run_id},
         )
@@ -261,7 +262,7 @@ def final_summary_sensor_after_all_vrp(
     )
 
     # Expected number of partitions (one per market)
-    expected_total = len(MARKETS)
+    expected_total = len(ACTIVE_MARKETS)
 
     # Only trigger if all expected partitions are complete and successful
     if completed_count == expected_total and failed_count == 0:
