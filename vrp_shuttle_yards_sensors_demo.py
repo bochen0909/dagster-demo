@@ -9,29 +9,100 @@ the same market immediately after the upstream market run succeeds.
 
 from datetime import datetime
 from typing import Iterable, Optional
+import random
 
 from dagster import (
+    AssetExecutionContext,
     AssetSelection,
+    ConfigurableResource,
     DagsterRunStatus,
     DefaultScheduleStatus,
     DefaultSensorStatus,
     Definitions,
+    DynamicPartitionsDefinition,
+    MetadataValue,
     RunRequest,
     RunsFilter,
     RunStatusSensorContext,
     ScheduleDefinition,
-    StaticPartitionsDefinition,
     asset,
     define_asset_job,
     run_status_sensor,
 )
 
-ACTIVE_MARKETS = ["austin", "chicago", "denver", "phoenix"]
-market_partitions = StaticPartitionsDefinition(ACTIVE_MARKETS)
+# ACTIVE_MARKETS = ["austin", "chicago", "denver", "phoenix"]
+# market_partitions = StaticPartitionsDefinition(ACTIVE_MARKETS)
+market_partitions = DynamicPartitionsDefinition(name="vrp_shuttle_yards_active_markets")
 default_sensor_status = DefaultSensorStatus.RUNNING
 default_schedule_status = DefaultScheduleStatus.RUNNING
 
+# Dummy SnowflakeResource ----------------------------------------------
+class SnowflakeResource(ConfigurableResource):
+    """Dummy Snowflake resource that returns random markets."""
+    
+    def execute_raw_sql(self, query: str) -> list:
+        """Mock SQL execution that returns random markets."""
+        all_markets = ["austin", "chicago", "denver", "phoenix", "seattle", "miami", "dallas"]
+        # Randomly select 3-6 markets
+        num_markets = random.randint(3, 6)
+        selected_markets = random.sample(all_markets, num_markets)
+        # Return as list of tuples to mimic database result
+        return [(market,) for market in sorted(selected_markets)]
+
 # Dummy assets --------------------------------------------------------------
+@asset
+def market_partitions_asset(
+    context: AssetExecutionContext, snowflake_v2: SnowflakeResource
+) -> None:
+    """
+    Asset to sync market partitions from database.
+    """
+    # Fetch current markets from database
+    query = """
+    SELECT BRNCH_CD
+    FROM SUPPLY_CHAIN.SUPPLY_CHAIN.VIEW_ACTIVE_MARKETS_SC
+    WHERE REPORTING_MKT_FLG IN ('X')
+    """
+    result = snowflake_v2.execute_raw_sql(query)
+    current_markets = {row[0] for row in result}
+
+    # Get existing partitions
+    existing_partitions = set(
+        context.instance.get_dynamic_partitions("vrp_shuttle_yards_active_markets")
+    )
+
+    # Find new markets to add
+    markets_to_add = current_markets - existing_partitions
+
+    markets_to_delete = existing_partitions - current_markets
+
+    if markets_to_add:
+        context.instance.add_dynamic_partitions(
+            "vrp_shuttle_yards_active_markets", list(markets_to_add)
+        )
+        context.log.info(f"Added new market partitions: {markets_to_add}")
+    
+    if markets_to_delete:
+        for market in markets_to_delete:
+            context.log.info(f"Deleting market partition: {market}")
+            context.instance.delete_dynamic_partition(
+                "vrp_shuttle_yards_active_markets", market
+            )
+    
+    if not markets_to_add and not markets_to_delete:
+        context.log.info("No new markets to add or delete.")
+
+    metadata = {
+        "# partitions": len(current_markets),
+        "# deleted partitions": len(markets_to_delete),
+        "# added partitions": len(markets_to_add),
+        "partitions": MetadataValue.json(list(current_markets)),
+        "deleted_partitions": MetadataValue.json(list(markets_to_delete)),
+        "added_partitions": MetadataValue.json(list(markets_to_add)),
+    }
+    context.add_asset_metadata(metadata)
+
+
 @asset
 def vrp_shuttle_yards_baseline_week_by_market_asset() -> str:
     """
@@ -80,7 +151,9 @@ def vrp_shuttle_yards_final_summary_asset() -> str:
 # Jobs that target the assets -----------------------------------------------
 vrp_shuttle_yards_baseline_week_by_market_job = define_asset_job(
     "vrp_shuttle_yards_baseline_week_by_market_job",
-    selection=AssetSelection.assets(vrp_shuttle_yards_baseline_week_by_market_asset),
+    selection=AssetSelection.assets(
+        market_partitions_asset, vrp_shuttle_yards_baseline_week_by_market_asset
+    ),
 )
 
 vrp_shuttle_yards_clustering_job = define_asset_job(
@@ -130,7 +203,12 @@ def clustering_sensor_after_baseline(
     # Use baseline run_id as the batch identifier
     baseline_run_id = context.dagster_run.run_id
     
-    for market in MARKETS:
+    # Get current market partitions
+    active_markets = context.instance.get_dynamic_partitions(
+        "vrp_shuttle_yards_active_markets"
+    )
+    
+    for market in active_markets:
         yield RunRequest(
             run_key=f"clustering_{market}_{baseline_run_id}",
             partition_key=market,
@@ -262,7 +340,10 @@ def final_summary_sensor_after_all_vrp(
     )
 
     # Expected number of partitions (one per market)
-    expected_total = len(ACTIVE_MARKETS)
+    active_markets = context.instance.get_dynamic_partitions(
+        "vrp_shuttle_yards_active_markets"
+    )
+    expected_total = len(active_markets)
 
     # Only trigger if all expected partitions are complete and successful
     if completed_count == expected_total and failed_count == 0:
@@ -287,6 +368,7 @@ def final_summary_sensor_after_all_vrp(
 
 defs = Definitions(
     assets=[
+        market_partitions_asset,
         vrp_shuttle_yards_baseline_week_by_market_asset,
         vrp_shuttle_yards_clustering_asset,
         vrp_shuttle_yards_parameter_tuning_asset,
@@ -307,4 +389,7 @@ defs = Definitions(
         vrp_sensor_after_parameter_tuning,
         final_summary_sensor_after_all_vrp,
     ],
+    resources={
+        "snowflake_v2": SnowflakeResource(),
+    },
 )
